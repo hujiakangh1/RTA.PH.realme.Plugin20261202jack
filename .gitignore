@@ -1,0 +1,14 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Build output
+bin/
+obj/
+
+# Backup files
+*.bak
+
+# WorkBuddy workspace data
+.workbuddy/
