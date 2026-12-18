@@ -74,6 +74,72 @@ namespace RTA.realmePH.API.PlugIn.realmePH
 			return id > 0 ? OrganizationServiceHelper.GetOrgNumberById(ctx, id) : null;
 		}
 
+		private static bool IsExpiredNegativeReceivable(object originalAmount, DateTime agingDate,
+			bool agingByMonth, DateTime endDate, string createOrgNumber)
+		{
+			if (createOrgNumber?.StartsWith("1", StringComparison.Ordinal) != true
+				|| originalAmount == null || originalAmount == DBNull.Value
+				|| Convert.ToDecimal(originalAmount) >= 0m)
+			{
+				return false;
+			}
+
+			int age = agingByMonth ? GetMonthDifference(endDate, agingDate) : endDate.Subtract(agingDate).Days;
+			return age >= (agingByMonth ? 4 : 91);
+		}
+
+		internal static DataTable FilterReceivablesForSoa(DataTable receivables, bool agingByMonth,
+			bool agingByDocumentDate, DateTime endDate, string createOrgNumber)
+		{
+			if (createOrgNumber?.StartsWith("1", StringComparison.Ordinal) != true)
+			{
+				return receivables;
+			}
+
+			// Work on a copy: batch generation reuses the source data for other customers.
+			DataTable result = receivables.Clone();
+			string dateField = agingByDocumentDate ? "FDATE" : "FENDDATE";
+			foreach (DataRow row in receivables.Rows)
+			{
+				if (!IsExpiredNegativeReceivable(row["FALLAMOUNTFOR"], Convert.ToDateTime(row[dateField]),
+					agingByMonth, endDate, createOrgNumber))
+				{
+					result.ImportRow(row);
+				}
+			}
+			return result;
+		}
+
+		private static void FilterExpiredWriteoffDetails(DataTable writeoffs, DataTable receivables,
+			bool agingByMonth, bool agingByDocumentDate, DateTime endDate, string createOrgNumber)
+		{
+			if (createOrgNumber?.StartsWith("1", StringComparison.Ordinal) != true)
+			{
+				return;
+			}
+
+			string dateField = agingByDocumentDate ? "FDATE" : "FENDDATE";
+			var expiredPlans = new HashSet<Tuple<long, long>>();
+			foreach (DataRow row in receivables.Rows)
+			{
+				if (IsExpiredNegativeReceivable(row["FALLAMOUNTFOR"], Convert.ToDateTime(row[dateField]),
+					agingByMonth, endDate, createOrgNumber))
+				{
+					expiredPlans.Add(Tuple.Create(Convert.ToInt64(row["FID"]), Convert.ToInt64(row["FPlanId"])));
+				}
+			}
+			// Match the source installment, so an unexpired plan on the same bill remains visible.
+			for (int i = writeoffs.Rows.Count - 1; i >= 0; i--)
+			{
+				DataRow row = writeoffs.Rows[i];
+				if (string.Equals(Convert.ToString(row["FSOURCEFROMID"]), "AR_receivable", StringComparison.OrdinalIgnoreCase)
+					&& expiredPlans.Contains(Tuple.Create(Convert.ToInt64(row["FSRCBILLID"]), Convert.ToInt64(row["FSRCROWID"]))))
+				{
+					writeoffs.Rows.RemoveAt(i);
+				}
+			}
+		}
+
 		// Token: 0x060004EC RID: 1260 RVA: 0x0003BD38 File Offset: 0x00039F38
 		public void CreateObj(DynamicObject SOAObject, Context ctx, ref decimal outStandBalance, DataTable ReceivableDt = null, DataTable OtherRecdt = null, DataTable ReceiveDt = null, DataTable RefundDt = null)
 		{
@@ -102,7 +168,7 @@ namespace RTA.realmePH.API.PlugIn.realmePH
 				text5 = string.Format(" and FCurrencyID='{0}' ", text4);
 				flag6 = false;
 			}
-			string text6 = string.Format("/*dialect*/SELECT E.FCurrencyID CURRFNUMBER,FSRCBILLNO,FSRCDATE,FSOURCEFROMID,FENDDATE,FCURWRITTENOFFAMOUNTFOR,FCURWRITTENOFFAMOUNT,wr.FREMARK,rcl.FNAME as REName, e.FID, eH.FREPORTDATE from T_AR_RECMacthLogENTRY  e\r\n                                    left join T_AR_RECMACTHLOGENTRY_T t on t.FENTRYID=e.FENTRYID\r\n\t\t\t\t\t\t\t\t\tleft join ({5}) wr on wr.BillType=FSOURCEFROMID and wr.fbillno=FSRCBILLNO\r\n\t\t\t\t\t\t\t\t\tleft join T_BD_RECCONDITION_L rcl on rcl.fid=wr.FPAYCONDITON and rcl.FLOCALEID={0}\r\n                                    left join T_AR_RECMACTHLOG eH ON e.FID=eH.FID\r\n                                    where FCONTACTUNITTYPE='BD_Customer' and FCONTACTUNIT={1} {2} and eH.FREPORTDATE >= '{3}' and eH.FREPORTDATE<= '{4}' ", new object[]
+			string text6 = string.Format("/*dialect*/SELECT E.FCurrencyID CURRFNUMBER,FSRCBILLNO,FSRCDATE,FSOURCEFROMID,E.FSRCBILLID,E.FSRCROWID,FENDDATE,FCURWRITTENOFFAMOUNTFOR,FCURWRITTENOFFAMOUNT,wr.FREMARK,rcl.FNAME as REName, e.FID, eH.FREPORTDATE from T_AR_RECMacthLogENTRY  e\r\n                                    left join T_AR_RECMACTHLOGENTRY_T t on t.FENTRYID=e.FENTRYID\r\n\t\t\t\t\t\t\t\t\tleft join ({5}) wr on wr.BillType=FSOURCEFROMID and wr.fbillno=FSRCBILLNO\r\n\t\t\t\t\t\t\t\t\tleft join T_BD_RECCONDITION_L rcl on rcl.fid=wr.FPAYCONDITON and rcl.FLOCALEID={0}\r\n                                    left join T_AR_RECMACTHLOG eH ON e.FID=eH.FID\r\n                                    where FCONTACTUNITTYPE='BD_Customer' and FCONTACTUNIT={1} {2} and eH.FREPORTDATE >= '{3}' and eH.FREPORTDATE<= '{4}' ", new object[]
 			{
 				ctx.UserLocale.LCID,
 				text3,
@@ -139,7 +205,10 @@ namespace RTA.realmePH.API.PlugIn.realmePH
 				RefundDt = SOASGBillEditNew.GetRefundDataSql(text, flag, text3, text4, ctx);
 			}
 			DataTable dataTable = this.BuildDataTable4All();
-			this.AddDataTable(ref dataTable, ReceivableDt, ARRec);
+			// Filter before B/F, detail rows and totals, so every SOA section uses the same scope.
+			DataTable statementReceivables = FilterReceivablesForSoa(ReceivableDt, flag5,
+				this.DateFileId == "FDATE", Convert.ToDateTime(text), createOrgNumber);
+			this.AddDataTable(ref dataTable, statementReceivables, ARRec);
 			this.AddDataTable(ref dataTable, OtherRecdt, "Other Receivable");
 			this.AddDataTable(ref dataTable, ReceiveDt, "Collection Note");
 			this.AddDataTable(ref dataTable, RefundDt, "Refund Note");
@@ -193,6 +262,8 @@ namespace RTA.realmePH.API.PlugIn.realmePH
 				dynamicObject2["SEQ"] = this.SEQ;
 				this.thisEntry.Add(dynamicObject2);
 				DataTable dataTable2 = DBServiceHelper.ExecuteDataSet(ctx, text6).Tables[0];
+				FilterExpiredWriteoffDetails(dataTable2, ReceivableDt, flag5,
+					this.DateFileId == "FDATE", Convert.ToDateTime(text), createOrgNumber);
 				bool flag16 = flag6;
 				if (flag16)
 				{
@@ -306,7 +377,6 @@ namespace RTA.realmePH.API.PlugIn.realmePH
 		// Token: 0x060004ED RID: 1261 RVA: 0x0003C9FC File Offset: 0x0003ABFC
 		private void CalulateAging(DataView dvData, bool bAgingByMonth, DateTime endDate, ref decimal current, ref decimal current1to30, ref decimal current31to60, ref decimal current61to90, ref decimal current91to120, ref decimal currentOver120, bool isShowSub, string createOrgNumber)
 		{
-			bool filterOver90Receivables = createOrgNumber?.StartsWith("1", StringComparison.Ordinal) == true;
 			foreach (object obj in dvData)
 			{
 				DataRowView dataRowView = (DataRowView)obj;
@@ -314,10 +384,9 @@ namespace RTA.realmePH.API.PlugIn.realmePH
 				int age = bAgingByMonth
 					? GetMonthDifference(endDate, agingDate)
 					: endDate.Subtract(agingDate).Days;
-				if (filterOver90Receivables
-					&& age >= (bAgingByMonth ? 4 : 91)
-					&& string.Equals(dataRowView["REName"] as string, ARRec, StringComparison.Ordinal)
-					&& dataRowView.Row.Field<double?>("F_RTA_AMOUNTFOR") < 0d)
+				if (string.Equals(dataRowView["REName"] as string, ARRec, StringComparison.Ordinal)
+					&& IsExpiredNegativeReceivable(dataRowView["F_RTA_AMOUNTFOR"], agingDate,
+						bAgingByMonth, endDate, createOrgNumber))
 				{
 					continue;
 				}

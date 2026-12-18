@@ -18,6 +18,23 @@ namespace RTA.realmePH.API.PlugIn.realmePH
     {
         private string pageId = Guid.NewGuid().ToString();
 
+        internal static bool ShouldGenerateSoa(DataTable receivables, DataTable otherReceivables,
+            DataTable collections, DataTable refunds, bool includeCollectionsAndRefunds, bool allCurrencies)
+        {
+            var rows = receivables.AsEnumerable().Concat(otherReceivables.AsEnumerable());
+            if (includeCollectionsAndRefunds)
+            {
+                rows = rows.Concat(collections.AsEnumerable()).Concat(refunds.AsEnumerable());
+            }
+
+            // Match SOA aging: selected-currency amounts, or base amounts for All,
+            // mapped through double and truncated per row before calculating the net.
+            string balanceField = allCurrencies ? "FBalanceAmt" : "FBalanceAmtFor";
+            var calculator = new SOASGBillEditNew();
+            decimal netBalance = rows.Sum(row => calculator.setDecimal(Convert.ToDouble(row[balanceField]).ToString()));
+            return netBalance != 0m;
+        }
+
         public override void ButtonClick(ButtonClickEventArgs e)
         {
             base.ButtonClick(e);
@@ -53,13 +70,15 @@ namespace RTA.realmePH.API.PlugIn.realmePH
             DataTable collections = SOASGBillEditNew.GetReceiveDataSql(endDate, includeUnaudit, customerIds, queryCurrencies, Context);
             DataTable refunds = SOASGBillEditNew.GetRefundDataSql(endDate, includeUnaudit, customerIds, queryCurrencies, Context);
             long orgId = Context.CurrentOrganizationInfo.ID;
+            string createOrgNumber = OrganizationServiceHelper.GetOrgNumberById(Context, orgId);
 
             foreach (DynamicObject customer in customers)
             {
                 foreach (DynamicObject currency in currencies)
                 {
+                    bool statementAllCurrencies = string.Equals(Convert.ToString(currency["Number"]), "All", StringComparison.Ordinal);
                     string rowFilter = "FContactUnitID=" + customer["Id"];
-                    if (!allCurrencies)
+                    if (!statementAllCurrencies)
                     {
                         rowFilter += " AND FCURRENCYID=" + currency["Id"];
                     }
@@ -70,12 +89,16 @@ namespace RTA.realmePH.API.PlugIn.realmePH
                     refunds.DefaultView.RowFilter = rowFilter;
                     DataTable customerOtherReceivables = otherReceivables.DefaultView.ToTable();
                     DataTable customerReceivables = receivables.DefaultView.ToTable();
-                    DataTable customerCollections = collections.DefaultView.ToTable();
-                    DataTable customerRefunds = refunds.DefaultView.ToTable();
+                    DataTable customerCollections = includeCollectionsAndRefunds
+                        ? collections.DefaultView.ToTable() : collections.Clone();
+                    DataTable customerRefunds = includeCollectionsAndRefunds
+                        ? refunds.DefaultView.ToTable() : refunds.Clone();
 
-                    bool shouldGenerate = customerOtherReceivables.Rows.Count != 0
-                        || (customerReceivables.Rows.Count != 0 && customerReceivables.AsEnumerable().Sum(row => row.Field<decimal>("FBalanceAmt")) > 0m)
-                        || (includeCollectionsAndRefunds && (customerCollections.Rows.Count != 0 || customerRefunds.Rows.Count != 0));
+                    DataTable statementReceivables = SOASGBillEditNew.FilterReceivablesForSoa(
+                        customerReceivables, agingByMonth, agingByDocumentDate, DateTime.Parse(endDate).Date, createOrgNumber);
+
+                    bool shouldGenerate = ShouldGenerateSoa(statementReceivables, customerOtherReceivables,
+                        customerCollections, customerRefunds, includeCollectionsAndRefunds, statementAllCurrencies);
                     if (shouldGenerate)
                     {
                         var metadata = (FormMetadata)MetaDataServiceHelper.Load(Context, "RTA_SOABILL", true);
@@ -97,7 +120,7 @@ namespace RTA.realmePH.API.PlugIn.realmePH
                         soa["FUseOrgId_Id"] = orgId;
                         soa["FCreateDate"] = DateTime.Now;
                         soa["F_RTA_MonthOrDays"] = agingByMonth;
-                        soa["F_RTA_IsShowCurr"] = allCurrencies;
+                        soa["F_RTA_IsShowCurr"] = statementAllCurrencies;
 
                         var billPlugin = new SOASGBillEditNew { OrgId = orgId.ToString() };
                         decimal outstandingBalance = 0m;
